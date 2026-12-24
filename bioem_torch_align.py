@@ -7,6 +7,8 @@ import json
 import random
 import shutil
 import argparse
+import contextlib
+import ctypes
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -1180,6 +1182,39 @@ def write_trakem2_xml(xml_path, layer_records, tile_w, tile_h, is_16bit, invert_
         f.write('</trakem2>\n')
 
 
+def _get_z_crop_cache_budget_bytes():
+    """Returns a safe RAM budget for caching Pass-1 downsampled Z-crops (25% avail RAM, 1..16 GB)."""
+    fallback = 1536 * 1024 * 1024
+    try:
+        if os.name == "nt":
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                avail = int(stat.ullAvailPhys)
+                return max(1024 * 1024 * 1024, min(16 * 1024 * 1024 * 1024, avail // 4))
+        elif hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                total = int(pages) * int(page_size)
+                return max(1024 * 1024 * 1024, min(16 * 1024 * 1024 * 1024, total // 4))
+    except Exception:
+        pass
+    return fallback
+
+
 # 
 # (6) Main Entrypoint
 # 
@@ -1275,15 +1310,18 @@ def run_pipeline(
     p1_span = 0.55 if (is_spatial_mosaic and total_z > 1) else (0.95 if is_spatial_mosaic else 0.0)
     p2_span = 0.95 - p1_span if total_z > 1 else 0.0
 
-    io_workers = min(8, max(4, (os.cpu_count() or 4)))
-    compute_workers = (len(devices) * 2) if devices[0].type == "cuda" else 4
+    io_workers = min(12, max(4, (os.cpu_count() or 4)))
+    n_devs = len(devices)
+    compute_workers = (n_devs * 2) if devices[0].type == "cuda" else 4
 
     ds_z = 4 if max(tile_w, tile_h) >= 2048 else (2 if max(tile_w, tile_h) >= 512 else 1)
     margin_x = int(tile_w * 0.125)
     margin_y = int(tile_h * 0.125)
     z_crop_cache = {}
     z_crop_cache_bytes = 0
-    z_crop_budget_bytes = 1536 * 1024 * 1024  # Cap RAM cache at 1.5 GB
+    z_crop_budget_bytes = _get_z_crop_cache_budget_bytes()
+    cache_lock = threading.Lock()
+    progress_lock = threading.Lock()
 
     def _load_layer_imgs(layer_tiles, pool):
         coords = sorted(layer_tiles.keys())
@@ -1293,6 +1331,24 @@ def run_pipeline(
         coords = sorted(layer_tiles.keys())
         return dict(pool.map(lambda rc: (rc, _read_z_crop(layer_tiles[rc], tile_w, tile_h, ds_z)), coords))
 
+    def _cache_layer_z_crops(z_key, imgs_dict):
+        nonlocal z_crop_cache_bytes
+        if total_z <= 1:
+            return
+        with cache_lock:
+            if z_crop_cache_bytes >= z_crop_budget_bytes:
+                return
+        layer_crops = {}
+        layer_bytes = 0
+        for rc, img in imgs_dict.items():
+            crop = np.ascontiguousarray(img[margin_y:tile_h - margin_y:ds_z, margin_x:tile_w - margin_x:ds_z])
+            layer_crops[rc] = crop
+            layer_bytes += crop.nbytes
+        with cache_lock:
+            if z_crop_cache_bytes < z_crop_budget_bytes:
+                z_crop_cache[z_key] = layer_crops
+                z_crop_cache_bytes += layer_bytes
+
     pos_2d_by_z = {}
     cumulative_rigid = {sorted_zs[0]: (0.0, 0.0, 0.0)}
 
@@ -1300,7 +1356,7 @@ def run_pipeline(
          ThreadPoolExecutor(max_workers=compute_workers) as compute_pool:
 
         # 
-        # PASS 1: 2D Intra-Section Montaging (Double-Buffered I/O + Batched FFT)
+        # PASS 1: 2D Intra-Section Montaging (Multi-GPU Parallel Z-Sections + Double-Buffered I/O)
         # 
         if is_spatial_mosaic:
             t1 = time.time()
@@ -1312,44 +1368,73 @@ def run_pipeline(
             print("[Pass 1/3] 2D Intra-Section Montaging (%d sections)..." % total_z, flush=True)
             _emit("pass1", 0.02, 0.0, None, "[Pass 1/3] Starting 2D Montaging (ov X=%.1f%%, Y=%.1f%%)..." % (ov_x * 100.0, ov_y * 100.0))
 
-            prefetch_pool = ThreadPoolExecutor(max_workers=1)
-            try:
-                next_future = prefetch_pool.submit(_load_layer_imgs, tiles_by_z[sorted_zs[0]], io_pool)
-                for idx, z in enumerate(sorted_zs):
-                    curr_imgs = next_future.result()
-                    if idx + 1 < total_z:
-                        next_future = prefetch_pool.submit(_load_layer_imgs, tiles_by_z[sorted_zs[idx + 1]], io_pool)
-                    else:
-                        next_future = None
+            if n_devs > 1 and total_z > 1:
+                # Multi-GPU path (e.g. 2x RTX A4000): run 1 independent Z-section per GPU concurrently
+                next_idx = [0]
+                done_count = [0]
+                idx_lock = threading.Lock()
 
-                    pos_2d_by_z[z] = solve_2d_layer(
-                        tiles_by_z[z], tile_w, tile_h, (ov_x, ov_y), devices,
-                        preloaded_imgs=curr_imgs, io_pool=io_pool, compute_pool=compute_pool
-                    )
+                def _pass1_gpu_worker(dev):
+                    stream_ctx = torch.cuda.stream(torch.cuda.Stream(device=dev)) if dev.type == "cuda" else contextlib.nullcontext()
+                    with stream_ctx:
+                        while True:
+                            with idx_lock:
+                                if next_idx[0] >= total_z:
+                                    break
+                                my_idx = next_idx[0]
+                                next_idx[0] += 1
+                            z = sorted_zs[my_idx]
+                            curr_imgs = _load_layer_imgs(tiles_by_z[z], io_pool)
+                            layer_pos = solve_2d_layer(
+                                tiles_by_z[z], tile_w, tile_h, (ov_x, ov_y), [dev],
+                                preloaded_imgs=curr_imgs, io_pool=io_pool
+                            )
+                            _cache_layer_z_crops(z, curr_imgs)
+                            del curr_imgs
+                            with progress_lock:
+                                pos_2d_by_z[z] = layer_pos
+                                done_count[0] += 1
+                                done = done_count[0]
+                                elapsed = time.time() - t1
+                                eta = (elapsed / done) * (total_z - done)
+                                pct = (100.0 * done) / total_z
+                                msg = "[Pass 1/3] 2D Montage %d/%d (%.1f%%) | Elapsed: %s | Remaining: %s" % (
+                                    done, total_z, pct, format_eta(elapsed), format_eta(eta)
+                                )
+                                print("  " + msg, flush=True)
+                                _emit("pass1", p1_span * (float(done) / total_z), elapsed, eta, msg)
 
-                    # Cache tiny downsampled Z-crops while tiles are already in RAM (eliminates Pass 2 disk I/O)
-                    if total_z > 1 and z_crop_cache_bytes < z_crop_budget_bytes:
-                        layer_crops = {}
-                        layer_bytes = 0
-                        for rc, img in curr_imgs.items():
-                            crop = np.ascontiguousarray(img[margin_y:tile_h - margin_y:ds_z, margin_x:tile_w - margin_x:ds_z])
-                            layer_crops[rc] = crop
-                            layer_bytes += crop.nbytes
-                        z_crop_cache[z] = layer_crops
-                        z_crop_cache_bytes += layer_bytes
+                with ThreadPoolExecutor(max_workers=n_devs) as gpu_pool:
+                    list(gpu_pool.map(_pass1_gpu_worker, devices))
+            else:
+                prefetch_pool = ThreadPoolExecutor(max_workers=1)
+                try:
+                    next_future = prefetch_pool.submit(_load_layer_imgs, tiles_by_z[sorted_zs[0]], io_pool)
+                    for idx, z in enumerate(sorted_zs):
+                        curr_imgs = next_future.result()
+                        if idx + 1 < total_z:
+                            next_future = prefetch_pool.submit(_load_layer_imgs, tiles_by_z[sorted_zs[idx + 1]], io_pool)
+                        else:
+                            next_future = None
 
-                    del curr_imgs
-                    done = idx + 1
-                    elapsed = time.time() - t1
-                    eta = (elapsed / done) * (total_z - done)
-                    pct = (100.0 * done) / total_z
-                    msg = "[Pass 1/3] 2D Montage %d/%d (%.1f%%) | Elapsed: %s | Remaining: %s" % (
-                        done, total_z, pct, format_eta(elapsed), format_eta(eta)
-                    )
-                    print("  " + msg, flush=True)
-                    _emit("pass1", p1_span * (float(done) / total_z), elapsed, eta, msg)
-            finally:
-                prefetch_pool.shutdown(wait=True)
+                        pos_2d_by_z[z] = solve_2d_layer(
+                            tiles_by_z[z], tile_w, tile_h, (ov_x, ov_y), devices,
+                            preloaded_imgs=curr_imgs, io_pool=io_pool, compute_pool=compute_pool
+                        )
+                        _cache_layer_z_crops(z, curr_imgs)
+                        del curr_imgs
+
+                        done = idx + 1
+                        elapsed = time.time() - t1
+                        eta = (elapsed / done) * (total_z - done)
+                        pct = (100.0 * done) / total_z
+                        msg = "[Pass 1/3] 2D Montage %d/%d (%.1f%%) | Elapsed: %s | Remaining: %s" % (
+                            done, total_z, pct, format_eta(elapsed), format_eta(eta)
+                        )
+                        print("  " + msg, flush=True)
+                        _emit("pass1", p1_span * (float(done) / total_z), elapsed, eta, msg)
+                finally:
+                    prefetch_pool.shutdown(wait=True)
             print("[Pass 1/3] Completed in %s." % format_eta(time.time() - t1), flush=True)
         else:
             print("\n[Pass 1/3] Skipped (single tile per Z-section).", flush=True)
@@ -1357,7 +1442,7 @@ def run_pipeline(
                 pos_2d_by_z[z] = {rc: (0.0, 0.0) for rc in tiles_by_z[z]}
 
         # 
-        # PASS 2: Sequential Layer-as-Rigid-Unit Z-Alignment (Batched + FFT Reuse + Prefetch)
+        # PASS 2: Layer-as-Rigid-Unit Z-Alignment (Multi-GPU Split + Batched FFT Reuse + Prefetch)
         # 
         if total_z > 1:
             t2 = time.time()
@@ -1365,63 +1450,129 @@ def run_pipeline(
             print("\n[Pass 2/3] Layer-as-Rigid-Unit Z-Alignment (%d transitions)..." % total_trans, flush=True)
             _emit("pass2", p1_span, 0.0, None, "[Pass 2/3] Starting Z-Alignment (%d transitions)..." % total_trans)
 
-            prefetch_pool = ThreadPoolExecutor(max_workers=1)
-            try:
-                z0 = sorted_zs[0]
-                ref_crops_0 = z_crop_cache.pop(z0, None)
-                if ref_crops_0 is None:
-                    ref_crops_0 = _load_layer_z_crops(tiles_by_z[z0], io_pool)
+            pairwise_results = [None] * total_z  # index i holds (d_theta, d_tx, d_ty, n_inliers) for z[i-1] -> z[i]
 
-                def _get_or_load_z(z_key):
-                    cached = z_crop_cache.pop(z_key, None)
-                    if cached is not None:
-                        return cached
-                    return _load_layer_z_crops(tiles_by_z[z_key], io_pool)
+            if n_devs > 1 and total_trans >= 2:
+                # Partition transitions into contiguous chunks (1 per GPU) so each GPU reuses prev_ffts cleanly
+                chunk_ranges = []
+                base_sz, rem = divmod(total_trans, n_devs)
+                cur = 1
+                for d_i in range(n_devs):
+                    sz = base_sz + (1 if d_i < rem else 0)
+                    if sz > 0:
+                        chunk_ranges.append((devices[d_i], cur, cur + sz))
+                        cur += sz
 
-                next_z_future = prefetch_pool.submit(_get_or_load_z, sorted_zs[1])
-                prev_ffts = None
-                prev_crops = ref_crops_0
+                done_trans = [0]
 
-                for i in range(1, total_z):
-                    z_prev = sorted_zs[i - 1]
-                    z_curr = sorted_zs[i]
+                def _pass2_gpu_worker(job):
+                    dev, start_i, end_i = job
+                    stream_ctx = torch.cuda.stream(torch.cuda.Stream(device=dev)) if dev.type == "cuda" else contextlib.nullcontext()
+                    with stream_ctx:
+                        z_init = sorted_zs[start_i - 1]
+                        prev_crops = z_crop_cache.get(z_init)
+                        if prev_crops is None:
+                            prev_crops = _load_layer_z_crops(tiles_by_z[z_init], io_pool)
+                        prev_ffts = None
+                        for i in range(start_i, end_i):
+                            z_prev = sorted_zs[i - 1]
+                            z_curr = sorted_zs[i]
+                            curr_crops = z_crop_cache.get(z_curr)
+                            if curr_crops is None:
+                                curr_crops = _load_layer_z_crops(tiles_by_z[z_curr], io_pool)
 
-                    curr_crops = next_z_future.result()
-                    if i + 1 < total_z:
-                        next_z_future = prefetch_pool.submit(_get_or_load_z, sorted_zs[i + 1])
-                    else:
-                        next_z_future = None
+                            res, prev_ffts = align_z_pair_rigid(
+                                tiles_by_z[z_prev], pos_2d_by_z[z_prev],
+                                tiles_by_z[z_curr], pos_2d_by_z[z_curr],
+                                tile_w, tile_h, [dev],
+                                ref_crops=prev_crops if prev_ffts is None else None,
+                                mov_crops=curr_crops,
+                                ref_ffts=prev_ffts,
+                                return_mov_ffts=True,
+                                io_pool=io_pool,
+                            )
+                            prev_crops = curr_crops
+                            pairwise_results[i] = res
 
-                    (d_theta, d_tx, d_ty, n_inliers), prev_ffts = align_z_pair_rigid(
-                        tiles_by_z[z_prev], pos_2d_by_z[z_prev],
-                        tiles_by_z[z_curr], pos_2d_by_z[z_curr],
-                        tile_w, tile_h, devices,
-                        ref_crops=prev_crops if prev_ffts is None else None,
-                        mov_crops=curr_crops,
-                        ref_ffts=prev_ffts,
-                        return_mov_ffts=True,
-                        io_pool=io_pool,
-                    )
-                    prev_crops = curr_crops
+                            with progress_lock:
+                                done_trans[0] += 1
+                                d_cnt = done_trans[0]
+                                elapsed = time.time() - t2
+                                eta = (elapsed / d_cnt) * (total_trans - d_cnt)
+                                pct = (100.0 * d_cnt) / total_trans
+                                msg = "[Pass 2/3] Z-Align %d/%d (%.1f%%, inliers=%d) | Elapsed: %s | Remaining: %s" % (
+                                    d_cnt, total_trans, pct, res[3], format_eta(elapsed), format_eta(eta)
+                                )
+                                print("  " + msg, flush=True)
+                                _emit("pass2", p1_span + p2_span * (float(d_cnt) / total_trans), elapsed, eta, msg)
 
-                    prev_th, prev_tx, prev_ty = cumulative_rigid[z_prev]
-                    c_p, s_p = math.cos(prev_th), math.sin(prev_th)
+                with ThreadPoolExecutor(max_workers=len(chunk_ranges)) as gpu_pool:
+                    list(gpu_pool.map(_pass2_gpu_worker, chunk_ranges))
+                z_crop_cache.clear()
+            else:
+                prefetch_pool = ThreadPoolExecutor(max_workers=1)
+                try:
+                    z0 = sorted_zs[0]
+                    ref_crops_0 = z_crop_cache.pop(z0, None)
+                    if ref_crops_0 is None:
+                        ref_crops_0 = _load_layer_z_crops(tiles_by_z[z0], io_pool)
 
-                    cum_th = prev_th + d_theta
-                    cum_tx = c_p * d_tx - s_p * d_ty + prev_tx
-                    cum_ty = s_p * d_tx + c_p * d_ty + prev_ty
-                    cumulative_rigid[z_curr] = (cum_th, cum_tx, cum_ty)
+                    def _get_or_load_z(z_key):
+                        cached = z_crop_cache.pop(z_key, None)
+                        if cached is not None:
+                            return cached
+                        return _load_layer_z_crops(tiles_by_z[z_key], io_pool)
 
-                    elapsed = time.time() - t2
-                    eta = (elapsed / i) * (total_trans - i)
-                    pct = (100.0 * i) / total_trans
-                    msg = "[Pass 2/3] Z-Align %d/%d (%.1f%%, inliers=%d) | Elapsed: %s | Remaining: %s" % (
-                        i, total_trans, pct, n_inliers, format_eta(elapsed), format_eta(eta)
-                    )
-                    print("  " + msg, flush=True)
-                    _emit("pass2", p1_span + p2_span * (float(i) / total_trans), elapsed, eta, msg)
-            finally:
-                prefetch_pool.shutdown(wait=True)
+                    next_z_future = prefetch_pool.submit(_get_or_load_z, sorted_zs[1])
+                    prev_ffts = None
+                    prev_crops = ref_crops_0
+
+                    for i in range(1, total_z):
+                        z_prev = sorted_zs[i - 1]
+                        z_curr = sorted_zs[i]
+
+                        curr_crops = next_z_future.result()
+                        if i + 1 < total_z:
+                            next_z_future = prefetch_pool.submit(_get_or_load_z, sorted_zs[i + 1])
+                        else:
+                            next_z_future = None
+
+                        res, prev_ffts = align_z_pair_rigid(
+                            tiles_by_z[z_prev], pos_2d_by_z[z_prev],
+                            tiles_by_z[z_curr], pos_2d_by_z[z_curr],
+                            tile_w, tile_h, devices,
+                            ref_crops=prev_crops if prev_ffts is None else None,
+                            mov_crops=curr_crops,
+                            ref_ffts=prev_ffts,
+                            return_mov_ffts=True,
+                            io_pool=io_pool,
+                        )
+                        prev_crops = curr_crops
+                        pairwise_results[i] = res
+
+                        elapsed = time.time() - t2
+                        eta = (elapsed / i) * (total_trans - i)
+                        pct = (100.0 * i) / total_trans
+                        msg = "[Pass 2/3] Z-Align %d/%d (%.1f%%, inliers=%d) | Elapsed: %s | Remaining: %s" % (
+                            i, total_trans, pct, res[3], format_eta(elapsed), format_eta(eta)
+                        )
+                        print("  " + msg, flush=True)
+                        _emit("pass2", p1_span + p2_span * (float(i) / total_trans), elapsed, eta, msg)
+                finally:
+                    prefetch_pool.shutdown(wait=True)
+
+            # Accumulate pairwise rigid transforms in exact Z order
+            for i in range(1, total_z):
+                z_prev = sorted_zs[i - 1]
+                z_curr = sorted_zs[i]
+                d_theta, d_tx, d_ty, _ = pairwise_results[i]
+                prev_th, prev_tx, prev_ty = cumulative_rigid[z_prev]
+                c_p, s_p = math.cos(prev_th), math.sin(prev_th)
+                cum_th = prev_th + d_theta
+                cum_tx = c_p * d_tx - s_p * d_ty + prev_tx
+                cum_ty = s_p * d_tx + c_p * d_ty + prev_ty
+                cumulative_rigid[z_curr] = (cum_th, cum_tx, cum_ty)
+
             print("[Pass 2/3] Completed in %s." % format_eta(time.time() - t2), flush=True)
         else:
             print("\n[Pass 2/3] Skipped (single Z-section).", flush=True)
