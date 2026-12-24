@@ -8,6 +8,7 @@ import random
 import shutil
 import argparse
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from xml.sax.saxutils import escape as xml_escape
 
@@ -98,8 +99,13 @@ def detect_compute_devices():
 
 
 # ==============================================================================
-# (2) PyTorch Bandpass FFT Phase Correlation Engine
+# (2) PyTorch Bandpass FFT Phase Correlation Engine (Cached Masks + Batched FFT)
 # ==============================================================================
+_PHASE_CORR_CACHE = {}
+_PHASE_CORR_CACHE_LOCK = threading.Lock()
+_OFFSETS_11_CACHE = {}
+
+
 def _tukey_window_1d(length, alpha, device):
     """Flat-top Tukey window (alpha=0 -> rectangular, alpha=1 -> Hann)."""
     if alpha <= 0.0 or length <= 2:
@@ -116,58 +122,31 @@ def _tukey_window_1d(length, alpha, device):
     return w
 
 
-@torch.inference_mode()
-def _torch_phase_correlate(strip_a_cpu, strip_b_cpu, device, downsample=1, linear_pad=False, tukey_alpha=0.20):
-    a_np = np.ascontiguousarray(strip_a_cpu, dtype=np.float32)
-    b_np = np.ascontiguousarray(strip_b_cpu, dtype=np.float32)
-
-    if downsample > 1:
-        a_np = a_np[::downsample, ::downsample]
-        b_np = b_np[::downsample, ::downsample]
-
-    h = min(a_np.shape[0], b_np.shape[0])
-    w = min(a_np.shape[1], b_np.shape[1])
-    if h < 16 or w < 16:
-        return 0.0, 0.0, 0.0
-
-    a = torch.from_numpy(a_np[:h, :w]).to(device=device, non_blocking=True)
-    b = torch.from_numpy(b_np[:h, :w]).to(device=device, non_blocking=True)
-
-    std_a = float(torch.std(a).item())
-    std_b = float(torch.std(b).item())
-    if std_a < 1e-4 or std_b < 1e-4:
-        return 0.0, 0.0, 0.0
-
-    a = (a - torch.mean(a)) / std_a
-    b = (b - torch.mean(b)) / std_b
-
-    wy = _tukey_window_1d(h, tukey_alpha, device)[:, None]
-    wx = _tukey_window_1d(w, tukey_alpha, device)[None, :]
-    win = wy * wx
-    a = a * win
-    b = b * win
+def _get_phase_corr_masks(h, w, linear_pad, tukey_alpha, device):
+    """Returns cached (win, bandpass, valid_mask, fft_h, fft_w) on `device`."""
+    key = (int(h), int(w), bool(linear_pad), round(float(tukey_alpha), 4), str(device))
+    with _PHASE_CORR_CACHE_LOCK:
+        cached = _PHASE_CORR_CACHE.get(key)
+        if cached is not None:
+            return cached
 
     fft_h = (2 * h) if linear_pad else h
     fft_w = (2 * w) if linear_pad else w
 
-    fa = torch.fft.rfft2(a, s=(fft_h, fft_w))
-    fb = torch.fft.rfft2(b, s=(fft_h, fft_w))
+    wy = _tukey_window_1d(h, tukey_alpha, device)[:, None]
+    wx = _tukey_window_1d(w, tukey_alpha, device)[None, :]
+    win = wy * wx
 
     fy = torch.fft.fftfreq(fft_h, device=device, dtype=torch.float32)[:, None]
     fx = torch.fft.rfftfreq(fft_w, device=device, dtype=torch.float32)[None, :]
     freq_r = torch.sqrt(fy * fy + fx * fx)
-    # Suppress DC / slow illumination ramps and high-frequency Nyquist shot noise
     highpass = 1.0 - torch.exp(-((freq_r / 0.015) ** 2))
     lowpass = torch.exp(-((freq_r / 0.35) ** 2))
     bandpass = highpass * lowpass
     bandpass[0, 0] = 0.0
 
-    cross = fa * torch.conj(fb)
-    cps = (cross / (torch.abs(cross) + 1e-8)) * bandpass
-    corr = torch.fft.irfft2(cps, s=(fft_h, fft_w))
-
+    valid_mask = None
     if linear_pad:
-        # Restrict valid shifts in linear mode to at most 80% of strip size so edge overlap stays meaningful
         max_sy = max(4, int(h * 0.80))
         max_sx = max(4, int(w * 0.80))
         sy_grid = torch.arange(fft_h, device=device)
@@ -175,74 +154,241 @@ def _torch_phase_correlate(strip_a_cpu, strip_b_cpu, device, downsample=1, linea
         sy_signed = torch.where(sy_grid >= fft_h // 2, sy_grid - fft_h, sy_grid)
         sx_signed = torch.where(sx_grid >= fft_w // 2, sx_grid - fft_w, sx_grid)
         valid_mask = (torch.abs(sy_signed)[:, None] <= max_sy) & (torch.abs(sx_signed)[None, :] <= max_sx)
-        corr_masked = corr.masked_fill(~valid_mask, float("-inf"))
-        flat_idx = int(torch.argmax(corr_masked).item())
+
+    entry = (win, bandpass, valid_mask, fft_h, fft_w)
+    with _PHASE_CORR_CACHE_LOCK:
+        if len(_PHASE_CORR_CACHE) >= 64:
+            _PHASE_CORR_CACHE.clear()
+        _PHASE_CORR_CACHE[key] = entry
+    return entry
+
+
+def _get_patch_offsets_11(device):
+    key = str(device)
+    with _PHASE_CORR_CACHE_LOCK:
+        cached = _OFFSETS_11_CACHE.get(key)
+        if cached is not None:
+            return cached
+    rng = torch.arange(-5, 6, device=device, dtype=torch.long)
+    oy = rng[None, :, None]
+    ox = rng[None, None, :]
+    entry = (oy, ox)
+    with _PHASE_CORR_CACHE_LOCK:
+        _OFFSETS_11_CACHE[key] = entry
+    return entry
+
+
+@torch.inference_mode()
+def _extract_peaks_from_corr_batch(corr, valid_mask, valid_std_mask, downsample, linear_pad):
+    """
+    Extracts (shift_x, shift_y, snr) for every item in a batched correlation map
+    `corr` of shape (B, fft_h, fft_w) using a SINGLE GPU->CPU synchronization.
+    """
+    B, fft_h, fft_w = corr.shape
+    device = corr.device
+
+    if valid_mask is not None:
+        corr_search = corr.masked_fill(~valid_mask[None, :, :], float("-inf"))
     else:
-        flat_idx = int(torch.argmax(corr).item())
+        corr_search = corr
 
-    py, px = divmod(flat_idx, fft_w)
-    peak_val = float(corr[py, px].item())
+    flat_idx = torch.argmax(corr_search.reshape(B, -1), dim=1)
+    py = torch.div(flat_idx, fft_w, rounding_mode="floor")
+    px = flat_idx % fft_w
 
-    yy = (torch.arange(fft_h, device=device)[:, None] - py + fft_h // 2) % fft_h - fft_h // 2
-    xx = (torch.arange(fft_w, device=device)[None, :] - px + fft_w // 2) % fft_w - fft_w // 2
-    bg_region = corr[(torch.abs(yy) > 5) | (torch.abs(xx) > 5)]
-    if linear_pad:
-        bg_region = bg_region[bg_region != 0.0]
-        if bg_region.numel() < 16:
-            bg_region = corr
-    bg_mean = float(torch.mean(bg_region).item())
-    bg_std = float(torch.std(bg_region).item()) + 1e-8
-    snr = (peak_val - bg_mean) / bg_std
+    b_idx = torch.arange(B, device=device, dtype=torch.long)
+    peak_val = corr[b_idx, py, px]
 
-    c_ym = float(corr[(py - 1) % fft_h, px].item())
-    c_yp = float(corr[(py + 1) % fft_h, px].item())
-    c_xm = float(corr[py, (px - 1) % fft_w].item())
-    c_xp = float(corr[py, (px + 1) % fft_w].item())
+    c_ym = corr[b_idx, (py - 1) % fft_h, px]
+    c_yp = corr[b_idx, (py + 1) % fft_h, px]
+    c_xm = corr[b_idx, py, (px - 1) % fft_w]
+    c_xp = corr[b_idx, py, (px + 1) % fft_w]
 
-    denom_y = 2.0 * (c_ym - 2.0 * peak_val + c_yp)
-    denom_x = 2.0 * (c_xm - 2.0 * peak_val + c_xp)
-    sub_y = max(-0.5, min(0.5, (c_ym - c_yp) / denom_y)) if abs(denom_y) > 1e-8 else 0.0
-    sub_x = max(-0.5, min(0.5, (c_xm - c_xp) / denom_x)) if abs(denom_x) > 1e-8 else 0.0
+    # Exact background mean & std excluding the 11x11 window around (py, px)
+    oy, ox = _get_patch_offsets_11(device)
+    patch_y = (py[:, None, None] + oy) % fft_h
+    patch_x = (px[:, None, None] + ox) % fft_w
+    patch_vals = corr[b_idx[:, None, None], patch_y, patch_x]
 
-    shift_y = (py - fft_h if py >= fft_h // 2 else py) + sub_y
-    shift_x = (px - fft_w if px >= fft_w // 2 else px) + sub_x
-    return float(shift_x * downsample), float(shift_y * downsample), snr
+    s_all = corr.sum(dim=(1, 2))
+    s2_all = (corr * corr).sum(dim=(1, 2))
+    s_patch = patch_vals.sum(dim=(1, 2))
+    s2_patch = (patch_vals * patch_vals).sum(dim=(1, 2))
+
+    n_bg = float(max(1, fft_h * fft_w - 121))
+    bg_mean = (s_all - s_patch) / n_bg
+    bg_var = ((s2_all - s2_patch) - n_bg * bg_mean * bg_mean).clamp_min(0.0) / max(1.0, n_bg - 1.0)
+    bg_std = torch.sqrt(bg_var) + 1e-8
+
+    # Single batched host transfer for all B items
+    packed = torch.stack(
+        [
+            valid_std_mask.to(torch.float32),
+            py.to(torch.float32),
+            px.to(torch.float32),
+            peak_val,
+            bg_mean,
+            bg_std,
+            c_ym,
+            c_yp,
+            c_xm,
+            c_xp,
+        ],
+        dim=1,
+    ).cpu().numpy()
+
+    results = []
+    half_h = fft_h // 2
+    half_w = fft_w // 2
+    for row in packed:
+        if row[0] < 0.5:
+            results.append((0.0, 0.0, 0.0))
+            continue
+        py_i = int(row[1])
+        px_i = int(row[2])
+        pk, bm, bs, ym, yp, xm, xp = float(row[3]), float(row[4]), float(row[5]), float(row[6]), float(row[7]), float(row[8]), float(row[9])
+        snr = (pk - bm) / bs
+        denom_y = 2.0 * (ym - 2.0 * pk + yp)
+        denom_x = 2.0 * (xm - 2.0 * pk + xp)
+        sub_y = max(-0.5, min(0.5, (ym - yp) / denom_y)) if abs(denom_y) > 1e-8 else 0.0
+        sub_x = max(-0.5, min(0.5, (xm - xp) / denom_x)) if abs(denom_x) > 1e-8 else 0.0
+        shift_y = (py_i - fft_h if py_i >= half_h else py_i) + sub_y
+        shift_x = (px_i - fft_w if px_i >= half_w else px_i) + sub_x
+        results.append((float(shift_x * downsample), float(shift_y * downsample), float(snr)))
+    return results
+
+
+@torch.inference_mode()
+def _torch_compute_fft_batch(imgs_cpu, device, downsample=1, linear_pad=False, tukey_alpha=0.20):
+    """
+    Normalizes, windows, and computes batched rfft2 for a list of same-shape 2D numpy arrays.
+    Returns (ffts_tensor, valid_std_mask, h, w).
+    """
+    if not imgs_cpu:
+        return None, None, 0, 0
+    if downsample > 1:
+        slices = [img[::downsample, ::downsample] for img in imgs_cpu]
+    else:
+        slices = imgs_cpu
+    h = min(s.shape[0] for s in slices)
+    w = min(s.shape[1] for s in slices)
+    if h < 16 or w < 16:
+        return None, None, h, w
+
+    stack_np = np.stack([np.ascontiguousarray(s[:h, :w], dtype=np.float32) for s in slices], axis=0)
+    t = torch.from_numpy(stack_np).to(device=device, non_blocking=True)
+    mean = t.mean(dim=(1, 2), keepdim=True)
+    std = t.std(dim=(1, 2), keepdim=True)
+    valid_std = (std.squeeze(2).squeeze(1) >= 1e-4)
+    t = (t - mean) / std.clamp_min(1e-4)
+
+    win, _, _, fft_h, fft_w = _get_phase_corr_masks(h, w, linear_pad, tukey_alpha, device)
+    t = t * win[None, :, :]
+    ffts = torch.fft.rfft2(t, s=(fft_h, fft_w))
+    return ffts, valid_std, h, w
+
+
+@torch.inference_mode()
+def _torch_phase_correlate_from_ffts(fa, fb, valid_a, valid_b, h, w, device, downsample=1, linear_pad=False, tukey_alpha=0.20):
+    _, bandpass, valid_mask, fft_h, fft_w = _get_phase_corr_masks(h, w, linear_pad, tukey_alpha, device)
+    cross = fa * torch.conj(fb)
+    cps = (cross / (torch.abs(cross) + 1e-8)) * bandpass[None, :, :]
+    corr = torch.fft.irfft2(cps, s=(fft_h, fft_w))
+    return _extract_peaks_from_corr_batch(corr, valid_mask, valid_a & valid_b, downsample, linear_pad)
+
+
+@torch.inference_mode()
+def _torch_phase_correlate_batch(list_a_cpu, list_b_cpu, device, downsample=1, linear_pad=False, tukey_alpha=0.20):
+    if not list_a_cpu:
+        return []
+    if downsample > 1:
+        sa = [a[::downsample, ::downsample] for a in list_a_cpu]
+        sb = [b[::downsample, ::downsample] for b in list_b_cpu]
+    else:
+        sa = list_a_cpu
+        sb = list_b_cpu
+
+    h = min(min(x.shape[0] for x in sa), min(x.shape[0] for x in sb))
+    w = min(min(x.shape[1] for x in sa), min(x.shape[1] for x in sb))
+    if h < 16 or w < 16:
+        return [(0.0, 0.0, 0.0)] * len(list_a_cpu)
+
+    a_np = np.stack([np.ascontiguousarray(x[:h, :w], dtype=np.float32) for x in sa], axis=0)
+    b_np = np.stack([np.ascontiguousarray(x[:h, :w], dtype=np.float32) for x in sb], axis=0)
+
+    a = torch.from_numpy(a_np).to(device=device, non_blocking=True)
+    b = torch.from_numpy(b_np).to(device=device, non_blocking=True)
+
+    mean_a = a.mean(dim=(1, 2), keepdim=True)
+    std_a = a.std(dim=(1, 2), keepdim=True)
+    mean_b = b.mean(dim=(1, 2), keepdim=True)
+    std_b = b.std(dim=(1, 2), keepdim=True)
+    valid_std = (std_a.squeeze(2).squeeze(1) >= 1e-4) & (std_b.squeeze(2).squeeze(1) >= 1e-4)
+
+    a = (a - mean_a) / std_a.clamp_min(1e-4)
+    b = (b - mean_b) / std_b.clamp_min(1e-4)
+
+    win, bandpass, valid_mask, fft_h, fft_w = _get_phase_corr_masks(h, w, linear_pad, tukey_alpha, device)
+    a = a * win[None, :, :]
+    b = b * win[None, :, :]
+
+    fa = torch.fft.rfft2(a, s=(fft_h, fft_w))
+    fb = torch.fft.rfft2(b, s=(fft_h, fft_w))
+
+    cross = fa * torch.conj(fb)
+    cps = (cross / (torch.abs(cross) + 1e-8)) * bandpass[None, :, :]
+    corr = torch.fft.irfft2(cps, s=(fft_h, fft_w))
+
+    return _extract_peaks_from_corr_batch(corr, valid_mask, valid_std, downsample, linear_pad)
+
+
+@torch.inference_mode()
+def _torch_phase_correlate(strip_a_cpu, strip_b_cpu, device, downsample=1, linear_pad=False, tukey_alpha=0.20):
+    return _torch_phase_correlate_batch(
+        [strip_a_cpu], [strip_b_cpu], device,
+        downsample=downsample, linear_pad=linear_pad, tukey_alpha=tukey_alpha
+    )[0]
 
 
 # 
 # (3) Pass 1: Intra-Layer 2D Montaging (Auto-Overlap + Multi-Block 1x + IRLS)
 # 
-def _match_pair_coarse_to_fine(img_a, img_b, tile_w, tile_h, nom_dx, nom_dy, max_drift_px, dev, min_snr=5.5):
+def _match_pair_coarse_to_fine(
+    img_a, img_b, tile_w, tile_h, nom_dx, nom_dy, max_drift_px, dev, min_snr=5.5, precomputed_stage1=None
+):
     """
     Two-stage registration for an adjacent tile pair (A -> B):
-      Stage 1: Zero-padded linear FFT at downsample=2 around nominal overlap (wrap-free).
+      Stage 1: Zero-padded linear FFT at downsample=ds1 around nominal overlap (wrap-free).
       Stage 2: Extract exact overlapping sub-rectangle at downsample=1 across up to 3 blocks
-               along the seam and return the consensus shift.
+               along the seam (batched on GPU/CPU) and return the consensus shift.
     """
     is_horiz = abs(nom_dx) >= abs(nom_dy)
-    max_dim = max(tile_w, tile_h)
-    ds1 = 4 if max_dim >= 3072 else (2 if max_dim >= 1024 else 1)
 
-    if is_horiz:
-        expected_ov = max(16, int(round(tile_w - abs(nom_dx))))
-        coarse_w = min(tile_w, max(expected_ov + int(tile_w * 0.12), int(tile_w * 0.24)))
-        xa0 = tile_w - coarse_w
-        xb0 = 0
-        crop_a = img_a[:, xa0:tile_w]
-        crop_b = img_b[:, xb0:coarse_w]
-        dx_s1, dy_s1, snr1 = _torch_phase_correlate(crop_a, crop_b, dev, downsample=ds1, linear_pad=True)
-        rel_x_c = (xa0 - xb0) + dx_s1
-        rel_y_c = dy_s1
+    if precomputed_stage1 is not None:
+        rel_x_c, rel_y_c, snr1 = precomputed_stage1
     else:
-        expected_ov = max(16, int(round(tile_h - abs(nom_dy))))
-        coarse_h = min(tile_h, max(expected_ov + int(tile_h * 0.12), int(tile_h * 0.24)))
-        ya0 = tile_h - coarse_h
-        yb0 = 0
-        crop_a = img_a[ya0:tile_h, :]
-        crop_b = img_b[yb0:coarse_h, :]
-        dx_s1, dy_s1, snr1 = _torch_phase_correlate(crop_a, crop_b, dev, downsample=ds1, linear_pad=True)
-        rel_x_c = dx_s1
-        rel_y_c = (ya0 - yb0) + dy_s1
+        max_dim = max(tile_w, tile_h)
+        ds1 = 4 if max_dim >= 3072 else (2 if max_dim >= 1024 else 1)
+        if is_horiz:
+            expected_ov = max(16, int(round(tile_w - abs(nom_dx))))
+            coarse_w = min(tile_w, max(expected_ov + int(tile_w * 0.12), int(tile_w * 0.24)))
+            xa0 = tile_w - coarse_w
+            xb0 = 0
+            crop_a = img_a[:, xa0:tile_w]
+            crop_b = img_b[:, xb0:coarse_w]
+            dx_s1, dy_s1, snr1 = _torch_phase_correlate(crop_a, crop_b, dev, downsample=ds1, linear_pad=True)
+            rel_x_c = (xa0 - xb0) + dx_s1
+            rel_y_c = dy_s1
+        else:
+            expected_ov = max(16, int(round(tile_h - abs(nom_dy))))
+            coarse_h = min(tile_h, max(expected_ov + int(tile_h * 0.12), int(tile_h * 0.24)))
+            ya0 = tile_h - coarse_h
+            yb0 = 0
+            crop_a = img_a[ya0:tile_h, :]
+            crop_b = img_b[yb0:coarse_h, :]
+            dx_s1, dy_s1, snr1 = _torch_phase_correlate(crop_a, crop_b, dev, downsample=ds1, linear_pad=True)
+            rel_x_c = dx_s1
+            rel_y_c = (ya0 - yb0) + dy_s1
 
     if snr1 < (min_snr * 0.7) or math.hypot(rel_x_c - nom_dx, rel_y_c - nom_dy) > max_drift_px:
         return None
@@ -263,7 +409,7 @@ def _match_pair_coarse_to_fine(img_a, img_b, tile_w, tile_h, nom_dx, nom_dy, max
     ov_b = img_b[iy0 - ry_i:iy1 - ry_i, ix0 - rx_i:ix1 - rx_i]
     t_alpha = 0.12 if min(ov_w, ov_h) < 48 else 0.22
 
-    # Split seam into up to 3 overlapping blocks along the long axis to reject local resin/charging regions
+    # Split seam into up to 3 overlapping blocks along the long axis (batched in 1 FFT call)
     n_blocks = 3 if (ov_h >= 240 if is_horiz else ov_w >= 240) else 1
     block_results = []
     if n_blocks == 1:
@@ -271,19 +417,24 @@ def _match_pair_coarse_to_fine(img_a, img_b, tile_w, tile_h, nom_dx, nom_dy, max
         if snr2 >= min_snr and math.hypot(dx2, dy2) <= 12.0:
             block_results.append((rx_i + dx2, ry_i + dy2, snr2))
     else:
+        blocks_a = []
+        blocks_b = []
         for b_idx in range(n_blocks):
             if is_horiz:
                 seg_h = int(ov_h * 0.45)
                 s0 = int((ov_h - seg_h) * (b_idx / float(n_blocks - 1)))
-                ba = ov_a[s0:s0 + seg_h, :]
-                bb = ov_b[s0:s0 + seg_h, :]
+                blocks_a.append(ov_a[s0:s0 + seg_h, :])
+                blocks_b.append(ov_b[s0:s0 + seg_h, :])
             else:
                 seg_w = int(ov_w * 0.45)
                 s0 = int((ov_w - seg_w) * (b_idx / float(n_blocks - 1)))
-                ba = ov_a[:, s0:s0 + seg_w]
-                bb = ov_b[:, s0:s0 + seg_w]
+                blocks_a.append(ov_a[:, s0:s0 + seg_w])
+                blocks_b.append(ov_b[:, s0:s0 + seg_w])
 
-            dx2, dy2, snr2 = _torch_phase_correlate(ba, bb, dev, downsample=1, linear_pad=False, tukey_alpha=t_alpha)
+        batch_res = _torch_phase_correlate_batch(
+            blocks_a, blocks_b, dev, downsample=1, linear_pad=False, tukey_alpha=t_alpha
+        )
+        for dx2, dy2, snr2 in batch_res:
             if snr2 >= min_snr and math.hypot(dx2, dy2) <= 12.0:
                 block_results.append((rx_i + dx2, ry_i + dy2, snr2))
 
@@ -313,10 +464,10 @@ def _match_pair_coarse_to_fine(img_a, img_b, tile_w, tile_h, nom_dx, nom_dy, max
     return (final_x, final_y, best_snr)
 
 
-def estimate_grid_overlap(layer_tiles, tile_w, tile_h, default_overlap_frac, devices):
+def estimate_grid_overlap(layer_tiles, tile_w, tile_h, default_overlap_frac, devices, io_pool=None):
     """
-    Probes central horizontal and vertical tile pairs to auto-detect actual
-    X and Y tile overlap fractions (handles 1%..30% overlap automatically).
+    Probes central horizontal and vertical tile pairs in parallel/batched FFTs
+    to auto-detect actual X and Y tile overlap fractions (handles 1%..30% overlap).
     """
     coords = sorted(layer_tiles.keys())
     if not coords:
@@ -336,33 +487,39 @@ def estimate_grid_overlap(layer_tiles, tile_w, tile_h, default_overlap_frac, dev
     if not h_pairs and not v_pairs:
         return default_overlap_frac, default_overlap_frac
 
-    needed = set()
-    for a, b in h_pairs + v_pairs:
-        needed.add(a)
-        needed.add(b)
-    imgs = {rc: tifffile.imread(layer_tiles[rc]) for rc in needed}
+    needed = sorted({rc for pair in (h_pairs + v_pairs) for rc in pair})
+    if io_pool is not None:
+        imgs = dict(io_pool.map(lambda rc: (rc, tifffile.imread(layer_tiles[rc])), needed))
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(needed))) as pool:
+            imgs = dict(pool.map(lambda rc: (rc, tifffile.imread(layer_tiles[rc])), needed))
+
     dev = devices[0]
     ds = 4 if max(tile_w, tile_h) >= 2048 else 2
 
     ov_x_samples = []
-    strip_w = min(tile_w, max(64, int(tile_w * 0.30)))
-    for a, b in h_pairs:
+    if h_pairs:
+        strip_w = min(tile_w, max(64, int(tile_w * 0.30)))
         xa0 = tile_w - strip_w
-        dx, dy, snr = _torch_phase_correlate(imgs[a][:, xa0:tile_w], imgs[b][:, 0:strip_w], dev, downsample=ds, linear_pad=True)
-        rel_x = xa0 + dx
-        ov = (tile_w - rel_x) / float(tile_w)
-        if snr >= 7.0 and 0.01 <= ov <= 0.30 and abs(dy) <= tile_h * 0.08:
-            ov_x_samples.append(ov)
+        h_a = [imgs[a][:, xa0:tile_w] for a, _ in h_pairs]
+        h_b = [imgs[b][:, 0:strip_w] for _, b in h_pairs]
+        for dx, dy, snr in _torch_phase_correlate_batch(h_a, h_b, dev, downsample=ds, linear_pad=True):
+            rel_x = xa0 + dx
+            ov = (tile_w - rel_x) / float(tile_w)
+            if snr >= 7.0 and 0.01 <= ov <= 0.30 and abs(dy) <= tile_h * 0.08:
+                ov_x_samples.append(ov)
 
     ov_y_samples = []
-    strip_h = min(tile_h, max(64, int(tile_h * 0.30)))
-    for a, b in v_pairs:
+    if v_pairs:
+        strip_h = min(tile_h, max(64, int(tile_h * 0.30)))
         ya0 = tile_h - strip_h
-        dx, dy, snr = _torch_phase_correlate(imgs[a][ya0:tile_h, :], imgs[b][0:strip_h, :], dev, downsample=ds, linear_pad=True)
-        rel_y = ya0 + dy
-        ov = (tile_h - rel_y) / float(tile_h)
-        if snr >= 7.0 and 0.01 <= ov <= 0.30 and abs(dx) <= tile_w * 0.08:
-            ov_y_samples.append(ov)
+        v_a = [imgs[a][ya0:tile_h, :] for a, _ in v_pairs]
+        v_b = [imgs[b][0:strip_h, :] for _, b in v_pairs]
+        for dx, dy, snr in _torch_phase_correlate_batch(v_a, v_b, dev, downsample=ds, linear_pad=True):
+            rel_y = ya0 + dy
+            ov = (tile_h - rel_y) / float(tile_h)
+            if snr >= 7.0 and 0.01 <= ov <= 0.30 and abs(dx) <= tile_w * 0.08:
+                ov_y_samples.append(ov)
 
     ov_x = sorted(ov_x_samples)[len(ov_x_samples) // 2] if ov_x_samples else default_overlap_frac
     ov_y = sorted(ov_y_samples)[len(ov_y_samples) // 2] if ov_y_samples else default_overlap_frac
@@ -387,7 +544,10 @@ def _is_connected(n_nodes, edges):
     return len(seen) == n_nodes
 
 
-def solve_2d_layer(layer_tiles, tile_w, tile_h, overlap_frac, devices, min_snr=5.5):
+def solve_2d_layer(
+    layer_tiles, tile_w, tile_h, overlap_frac, devices, min_snr=5.5,
+    preloaded_imgs=None, io_pool=None, compute_pool=None
+):
     coords = sorted(layer_tiles.keys())
     if not coords:
         return {}
@@ -409,28 +569,67 @@ def solve_2d_layer(layer_tiles, tile_w, tile_h, overlap_frac, devices, min_snr=5
     if len(coords) == 1:
         return nominal_pos
 
-    def _read_tile(rc):
-        return rc, tifffile.imread(layer_tiles[rc])
+    if preloaded_imgs is not None:
+        tile_imgs = preloaded_imgs
+    else:
+        def _read_tile(rc):
+            return rc, tifffile.imread(layer_tiles[rc])
 
-    tile_imgs = {}
-    with ThreadPoolExecutor(max_workers=8) as io_pool:
-        for rc, img in io_pool.map(_read_tile, coords):
-            tile_imgs[rc] = img
+        if io_pool is not None:
+            tile_imgs = dict(io_pool.map(_read_tile, coords))
+        else:
+            with ThreadPoolExecutor(max_workers=8) as local_io_pool:
+                tile_imgs = dict(local_io_pool.map(_read_tile, coords))
 
-    pairs = []
+    h_pairs = []
+    v_pairs = []
     coord_set = set(coords)
     for (r, c) in coords:
         if (r, c + 1) in coord_set:
-            pairs.append(((r, c), (r, c + 1)))
+            h_pairs.append(((r, c), (r, c + 1)))
         if (r + 1, c) in coord_set:
-            pairs.append(((r, c), (r + 1, c)))
+            v_pairs.append(((r, c), (r + 1, c)))
 
+    pairs = h_pairs + v_pairs
     if not pairs:
         return nominal_pos
 
     max_drift_px = max(tile_w, tile_h) * 0.12
     n_devs = len(devices)
-    workers = n_devs * 2 if devices[0].type == "cuda" else 4
+    max_dim = max(tile_w, tile_h)
+    ds1 = 4 if max_dim >= 3072 else (2 if max_dim >= 1024 else 1)
+
+    # Batched Stage 1: all H-pairs share identical strip dimensions; all V-pairs share identical strip dimensions
+    stage1_results = {}
+    max_batch = 16
+
+    if h_pairs:
+        expected_ov_x = max(16, int(round(tile_w - abs(step_x))))
+        coarse_w = min(tile_w, max(expected_ov_x + int(tile_w * 0.12), int(tile_w * 0.24)))
+        xa0 = tile_w - coarse_w
+        for b_idx, start in enumerate(range(0, len(h_pairs), max_batch)):
+            chunk = h_pairs[start:start + max_batch]
+            dev = devices[b_idx % n_devs]
+            list_a = [tile_imgs[a][:, xa0:tile_w] for a, _ in chunk]
+            list_b = [tile_imgs[b][:, 0:coarse_w] for _, b in chunk]
+            for pair, (dx_s1, dy_s1, snr1) in zip(
+                chunk, _torch_phase_correlate_batch(list_a, list_b, dev, downsample=ds1, linear_pad=True)
+            ):
+                stage1_results[pair] = (xa0 + dx_s1, dy_s1, snr1)
+
+    if v_pairs:
+        expected_ov_y = max(16, int(round(tile_h - abs(step_y))))
+        coarse_h = min(tile_h, max(expected_ov_y + int(tile_h * 0.12), int(tile_h * 0.24)))
+        ya0 = tile_h - coarse_h
+        for b_idx, start in enumerate(range(0, len(v_pairs), max_batch)):
+            chunk = v_pairs[start:start + max_batch]
+            dev = devices[b_idx % n_devs]
+            list_a = [tile_imgs[a][ya0:tile_h, :] for a, _ in chunk]
+            list_b = [tile_imgs[b][0:coarse_h, :] for _, b in chunk]
+            for pair, (dx_s1, dy_s1, snr1) in zip(
+                chunk, _torch_phase_correlate_batch(list_a, list_b, dev, downsample=ds1, linear_pad=True)
+            ):
+                stage1_results[pair] = (dx_s1, ya0 + dy_s1, snr1)
 
     def _match_pair(job):
         idx, (rc_a, rc_b) = job
@@ -438,7 +637,8 @@ def solve_2d_layer(layer_tiles, tile_w, tile_h, overlap_frac, devices, min_snr=5
         nom_dx = nominal_pos[rc_b][0] - nominal_pos[rc_a][0]
         nom_dy = nominal_pos[rc_b][1] - nominal_pos[rc_a][1]
         res = _match_pair_coarse_to_fine(
-            tile_imgs[rc_a], tile_imgs[rc_b], tile_w, tile_h, nom_dx, nom_dy, max_drift_px, dev, min_snr=min_snr
+            tile_imgs[rc_a], tile_imgs[rc_b], tile_w, tile_h, nom_dx, nom_dy, max_drift_px, dev,
+            min_snr=min_snr, precomputed_stage1=stage1_results.get((rc_a, rc_b))
         )
         if res is None:
             return None
@@ -446,10 +646,16 @@ def solve_2d_layer(layer_tiles, tile_w, tile_h, overlap_frac, devices, min_snr=5
         return (rc_a, rc_b, rel_x, rel_y, snr)
 
     valid_edges = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for res in pool.map(_match_pair, enumerate(pairs)):
+    if compute_pool is not None:
+        for res in compute_pool.map(_match_pair, enumerate(pairs)):
             if res is not None:
                 valid_edges.append(res)
+    else:
+        workers = n_devs * 2 if devices[0].type == "cuda" else 4
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for res in pool.map(_match_pair, enumerate(pairs)):
+                if res is not None:
+                    valid_edges.append(res)
 
     if not valid_edges:
         return nominal_pos
@@ -562,47 +768,104 @@ def fit_rigid_2d_procrustes(Q_pts, P_pts, outlier_thresh_px=35.0):
     return theta, tx, ty, n
 
 
-def align_z_pair_rigid(ref_tiles, ref_pos_2d, mov_tiles, mov_pos_2d, tile_w, tile_h, devices, min_snr=5.5):
-    shared_rcs = sorted(set(ref_tiles.keys()) & set(mov_tiles.keys()))
-    if not shared_rcs:
-        return 0.0, 0.0, 0.0, 0
-
+def _read_z_crop(path, tile_w, tile_h, ds):
     margin_x = int(tile_w * 0.125)
     margin_y = int(tile_h * 0.125)
+    img = tifffile.imread(path)
+    return np.ascontiguousarray(img[margin_y:tile_h - margin_y:ds, margin_x:tile_w - margin_x:ds])
+
+
+def align_z_pair_rigid(
+    ref_tiles, ref_pos_2d, mov_tiles, mov_pos_2d, tile_w, tile_h, devices, min_snr=5.5,
+    ref_crops=None, mov_crops=None, ref_ffts=None, return_mov_ffts=False, io_pool=None
+):
+    shared_rcs = sorted(set(ref_tiles.keys()) & set(mov_tiles.keys()))
+    if not shared_rcs:
+        return ((0.0, 0.0, 0.0, 0), None) if return_mov_ffts else (0.0, 0.0, 0.0, 0)
+
     cx_local = tile_w / 2.0
     cy_local = tile_h / 2.0
     n_devs = len(devices)
-    workers = n_devs * 2 if devices[0].type == "cuda" else 4
     ds = 4 if max(tile_w, tile_h) >= 2048 else (2 if max(tile_w, tile_h) >= 512 else 1)
 
-    def _match_z_tile(job):
-        idx, rc = job
-        dev = devices[idx % n_devs]
-        img_ref = tifffile.imread(ref_tiles[rc])[margin_y:tile_h - margin_y, margin_x:tile_w - margin_x]
-        img_mov = tifffile.imread(mov_tiles[rc])[margin_y:tile_h - margin_y, margin_x:tile_w - margin_x]
+    # Load missing cropped/downsampled tiles in parallel (zero I/O if preloaded or cached)
+    missing_ref = [rc for rc in shared_rcs if (ref_ffts is None or rc not in ref_ffts) and (ref_crops is None or rc not in ref_crops)]
+    missing_mov = [rc for rc in shared_rcs if (mov_crops is None or rc not in mov_crops)]
 
-        dx, dy, snr = _torch_phase_correlate(img_ref, img_mov, dev, downsample=ds)
-        if snr < min_snr or math.hypot(dx, dy) > max(tile_w, tile_h) * 0.25:
-            return None
+    local_ref_crops = dict(ref_crops) if ref_crops is not None else {}
+    local_mov_crops = dict(mov_crops) if mov_crops is not None else {}
 
-        rx, ry = ref_pos_2d[rc]
-        mx, my = mov_pos_2d[rc]
-        # dx = x_ref - x_mov shifts mov onto ref: moving point q_mov lands at q_ref = (rx+cx+dx, ry+cy+dy)
-        q_in_mov_frame = (mx + cx_local, my + cy_local)
-        p_ref = (rx + cx_local + dx, ry + cy_local + dy)
-        return q_in_mov_frame, p_ref
+    if missing_ref or missing_mov:
+        jobs = [("ref", rc, ref_tiles[rc]) for rc in missing_ref] + [("mov", rc, mov_tiles[rc]) for rc in missing_mov]
 
+        def _load_job(j):
+            kind, rc, path = j
+            return kind, rc, _read_z_crop(path, tile_w, tile_h, ds)
+
+        if io_pool is not None:
+            loaded = io_pool.map(_load_job, jobs)
+        else:
+            with ThreadPoolExecutor(max_workers=min(8, len(jobs))) as pool:
+                loaded = list(pool.map(_load_job, jobs))
+        for kind, rc, crop in loaded:
+            if kind == "ref":
+                local_ref_crops[rc] = crop
+            else:
+                local_mov_crops[rc] = crop
+
+    # Compute/reuse batched FFTs in chunks (<= 16 tiles per GPU launch)
+    max_batch = 16
+    mov_ffts_out = {} if return_mov_ffts else None
     Q_pts, P_pts = [], []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for res in pool.map(_match_z_tile, enumerate(shared_rcs)):
-            if res is not None:
-                Q_pts.append(res[0])
-                P_pts.append(res[1])
+    max_shift = max(tile_w, tile_h) * 0.25
+
+    for c_idx, start in enumerate(range(0, len(shared_rcs), max_batch)):
+        chunk_rcs = shared_rcs[start:start + max_batch]
+        dev = devices[c_idx % n_devs]
+
+        # Build moving FFTs for this chunk
+        mov_imgs = [local_mov_crops[rc] for rc in chunk_rcs]
+        fb, valid_b, h, w = _torch_compute_fft_batch(mov_imgs, dev, downsample=1, linear_pad=False)
+        if fb is None:
+            continue
+
+        if return_mov_ffts:
+            for i, rc in enumerate(chunk_rcs):
+                mov_ffts_out[rc] = (fb[i:i + 1], valid_b[i:i + 1], h, w, dev)
+
+        # Reuse reference FFTs if all chunk_rcs are cached on `dev` with matching (h, w)
+        can_reuse_ref = (
+            ref_ffts is not None
+            and all(
+                rc in ref_ffts and ref_ffts[rc][2] == h and ref_ffts[rc][3] == w and ref_ffts[rc][4] == dev
+                for rc in chunk_rcs
+            )
+        )
+        if can_reuse_ref:
+            fa = torch.cat([ref_ffts[rc][0] for rc in chunk_rcs], dim=0)
+            valid_a = torch.cat([ref_ffts[rc][1] for rc in chunk_rcs], dim=0)
+        else:
+            ref_imgs = [local_ref_crops[rc] for rc in chunk_rcs]
+            fa, valid_a, _, _ = _torch_compute_fft_batch(ref_imgs, dev, downsample=1, linear_pad=False)
+            if fa is None:
+                continue
+
+        batch_res = _torch_phase_correlate_from_ffts(
+            fa, fb, valid_a, valid_b, h, w, dev, downsample=ds, linear_pad=False
+        )
+        for rc, (dx, dy, snr) in zip(chunk_rcs, batch_res):
+            if snr < min_snr or math.hypot(dx, dy) > max_shift:
+                continue
+            rx, ry = ref_pos_2d[rc]
+            mx, my = mov_pos_2d[rc]
+            q_in_mov_frame = (mx + cx_local, my + cy_local)
+            p_ref = (rx + cx_local + dx, ry + cy_local + dy)
+            Q_pts.append(q_in_mov_frame)
+            P_pts.append(p_ref)
 
     fit = fit_rigid_2d_procrustes(Q_pts, P_pts, outlier_thresh_px=35.0)
-    if fit is None:
-        return 0.0, 0.0, 0.0, 0
-    return fit
+    result = (0.0, 0.0, 0.0, 0) if fit is None else fit
+    return (result, mov_ffts_out) if return_mov_ffts else result
 
 
 # 
@@ -1012,72 +1275,156 @@ def run_pipeline(
     p1_span = 0.55 if (is_spatial_mosaic and total_z > 1) else (0.95 if is_spatial_mosaic else 0.0)
     p2_span = 0.95 - p1_span if total_z > 1 else 0.0
 
-    # 
-    # PASS 1: 2D Intra-Section Montaging
-    # 
+    io_workers = min(8, max(4, (os.cpu_count() or 4)))
+    compute_workers = (len(devices) * 2) if devices[0].type == "cuda" else 4
+
+    ds_z = 4 if max(tile_w, tile_h) >= 2048 else (2 if max(tile_w, tile_h) >= 512 else 1)
+    margin_x = int(tile_w * 0.125)
+    margin_y = int(tile_h * 0.125)
+    z_crop_cache = {}
+    z_crop_cache_bytes = 0
+    z_crop_budget_bytes = 1536 * 1024 * 1024  # Cap RAM cache at 1.5 GB
+
+    def _load_layer_imgs(layer_tiles, pool):
+        coords = sorted(layer_tiles.keys())
+        return dict(pool.map(lambda rc: (rc, tifffile.imread(layer_tiles[rc])), coords))
+
+    def _load_layer_z_crops(layer_tiles, pool):
+        coords = sorted(layer_tiles.keys())
+        return dict(pool.map(lambda rc: (rc, _read_z_crop(layer_tiles[rc], tile_w, tile_h, ds_z)), coords))
+
     pos_2d_by_z = {}
-    if is_spatial_mosaic:
-        t1 = time.time()
-        probe_z = sorted_zs[total_z // 2]
-        ov_x, ov_y = estimate_grid_overlap(tiles_by_z[probe_z], tile_w, tile_h, overlap_frac, devices)
-        print("\n[Pass 1/3] Detected overlap: X=%.2f%%, Y=%.2f%%" % (ov_x * 100.0, ov_y * 100.0), flush=True)
-        print("[Pass 1/3] 2D Intra-Section Montaging (%d sections)..." % total_z, flush=True)
-        _emit("pass1", 0.02, 0.0, None, "[Pass 1/3] Starting 2D Montaging (ov X=%.1f%%, Y=%.1f%%)..." % (ov_x * 100.0, ov_y * 100.0))
-        for idx, z in enumerate(sorted_zs):
-            pos_2d_by_z[z] = solve_2d_layer(tiles_by_z[z], tile_w, tile_h, (ov_x, ov_y), devices)
-            done = idx + 1
-            elapsed = time.time() - t1
-            eta = (elapsed / done) * (total_z - done)
-            pct = (100.0 * done) / total_z
-            msg = "[Pass 1/3] 2D Montage %d/%d (%.1f%%) | Elapsed: %s | Remaining: %s" % (
-                done, total_z, pct, format_eta(elapsed), format_eta(eta)
-            )
-            print("  " + msg, flush=True)
-            _emit("pass1", p1_span * (float(done) / total_z), elapsed, eta, msg)
-        print("[Pass 1/3] Completed in %s." % format_eta(time.time() - t1), flush=True)
-    else:
-        print("\n[Pass 1/3] Skipped (single tile per Z-section).", flush=True)
-        for z in sorted_zs:
-            pos_2d_by_z[z] = {rc: (0.0, 0.0) for rc in tiles_by_z[z]}
-
-    # 
-    # PASS 2: Sequential Layer-as-Rigid-Unit Z-Alignment
-    # 
     cumulative_rigid = {sorted_zs[0]: (0.0, 0.0, 0.0)}
-    if total_z > 1:
-        t2 = time.time()
-        total_trans = total_z - 1
-        print("\n[Pass 2/3] Layer-as-Rigid-Unit Z-Alignment (%d transitions)..." % total_trans, flush=True)
-        _emit("pass2", p1_span, 0.0, None, "[Pass 2/3] Starting Z-Alignment (%d transitions)..." % total_trans)
-        for i in range(1, total_z):
-            z_prev = sorted_zs[i - 1]
-            z_curr = sorted_zs[i]
 
-            d_theta, d_tx, d_ty, n_inliers = align_z_pair_rigid(
-                tiles_by_z[z_prev], pos_2d_by_z[z_prev],
-                tiles_by_z[z_curr], pos_2d_by_z[z_curr],
-                tile_w, tile_h, devices
+    with ThreadPoolExecutor(max_workers=io_workers) as io_pool, \
+         ThreadPoolExecutor(max_workers=compute_workers) as compute_pool:
+
+        # 
+        # PASS 1: 2D Intra-Section Montaging (Double-Buffered I/O + Batched FFT)
+        # 
+        if is_spatial_mosaic:
+            t1 = time.time()
+            probe_z = sorted_zs[total_z // 2]
+            ov_x, ov_y = estimate_grid_overlap(
+                tiles_by_z[probe_z], tile_w, tile_h, overlap_frac, devices, io_pool=io_pool
             )
+            print("\n[Pass 1/3] Detected overlap: X=%.2f%%, Y=%.2f%%" % (ov_x * 100.0, ov_y * 100.0), flush=True)
+            print("[Pass 1/3] 2D Intra-Section Montaging (%d sections)..." % total_z, flush=True)
+            _emit("pass1", 0.02, 0.0, None, "[Pass 1/3] Starting 2D Montaging (ov X=%.1f%%, Y=%.1f%%)..." % (ov_x * 100.0, ov_y * 100.0))
 
-            prev_th, prev_tx, prev_ty = cumulative_rigid[z_prev]
-            c_p, s_p = math.cos(prev_th), math.sin(prev_th)
+            prefetch_pool = ThreadPoolExecutor(max_workers=1)
+            try:
+                next_future = prefetch_pool.submit(_load_layer_imgs, tiles_by_z[sorted_zs[0]], io_pool)
+                for idx, z in enumerate(sorted_zs):
+                    curr_imgs = next_future.result()
+                    if idx + 1 < total_z:
+                        next_future = prefetch_pool.submit(_load_layer_imgs, tiles_by_z[sorted_zs[idx + 1]], io_pool)
+                    else:
+                        next_future = None
 
-            cum_th = prev_th + d_theta
-            cum_tx = c_p * d_tx - s_p * d_ty + prev_tx
-            cum_ty = s_p * d_tx + c_p * d_ty + prev_ty
-            cumulative_rigid[z_curr] = (cum_th, cum_tx, cum_ty)
+                    pos_2d_by_z[z] = solve_2d_layer(
+                        tiles_by_z[z], tile_w, tile_h, (ov_x, ov_y), devices,
+                        preloaded_imgs=curr_imgs, io_pool=io_pool, compute_pool=compute_pool
+                    )
 
-            elapsed = time.time() - t2
-            eta = (elapsed / i) * (total_trans - i)
-            pct = (100.0 * i) / total_trans
-            msg = "[Pass 2/3] Z-Align %d/%d (%.1f%%, inliers=%d) | Elapsed: %s | Remaining: %s" % (
-                i, total_trans, pct, n_inliers, format_eta(elapsed), format_eta(eta)
-            )
-            print("  " + msg, flush=True)
-            _emit("pass2", p1_span + p2_span * (float(i) / total_trans), elapsed, eta, msg)
-        print("[Pass 2/3] Completed in %s." % format_eta(time.time() - t2), flush=True)
-    else:
-        print("\n[Pass 2/3] Skipped (single Z-section).", flush=True)
+                    # Cache tiny downsampled Z-crops while tiles are already in RAM (eliminates Pass 2 disk I/O)
+                    if total_z > 1 and z_crop_cache_bytes < z_crop_budget_bytes:
+                        layer_crops = {}
+                        layer_bytes = 0
+                        for rc, img in curr_imgs.items():
+                            crop = np.ascontiguousarray(img[margin_y:tile_h - margin_y:ds_z, margin_x:tile_w - margin_x:ds_z])
+                            layer_crops[rc] = crop
+                            layer_bytes += crop.nbytes
+                        z_crop_cache[z] = layer_crops
+                        z_crop_cache_bytes += layer_bytes
+
+                    del curr_imgs
+                    done = idx + 1
+                    elapsed = time.time() - t1
+                    eta = (elapsed / done) * (total_z - done)
+                    pct = (100.0 * done) / total_z
+                    msg = "[Pass 1/3] 2D Montage %d/%d (%.1f%%) | Elapsed: %s | Remaining: %s" % (
+                        done, total_z, pct, format_eta(elapsed), format_eta(eta)
+                    )
+                    print("  " + msg, flush=True)
+                    _emit("pass1", p1_span * (float(done) / total_z), elapsed, eta, msg)
+            finally:
+                prefetch_pool.shutdown(wait=True)
+            print("[Pass 1/3] Completed in %s." % format_eta(time.time() - t1), flush=True)
+        else:
+            print("\n[Pass 1/3] Skipped (single tile per Z-section).", flush=True)
+            for z in sorted_zs:
+                pos_2d_by_z[z] = {rc: (0.0, 0.0) for rc in tiles_by_z[z]}
+
+        # 
+        # PASS 2: Sequential Layer-as-Rigid-Unit Z-Alignment (Batched + FFT Reuse + Prefetch)
+        # 
+        if total_z > 1:
+            t2 = time.time()
+            total_trans = total_z - 1
+            print("\n[Pass 2/3] Layer-as-Rigid-Unit Z-Alignment (%d transitions)..." % total_trans, flush=True)
+            _emit("pass2", p1_span, 0.0, None, "[Pass 2/3] Starting Z-Alignment (%d transitions)..." % total_trans)
+
+            prefetch_pool = ThreadPoolExecutor(max_workers=1)
+            try:
+                z0 = sorted_zs[0]
+                ref_crops_0 = z_crop_cache.pop(z0, None)
+                if ref_crops_0 is None:
+                    ref_crops_0 = _load_layer_z_crops(tiles_by_z[z0], io_pool)
+
+                def _get_or_load_z(z_key):
+                    cached = z_crop_cache.pop(z_key, None)
+                    if cached is not None:
+                        return cached
+                    return _load_layer_z_crops(tiles_by_z[z_key], io_pool)
+
+                next_z_future = prefetch_pool.submit(_get_or_load_z, sorted_zs[1])
+                prev_ffts = None
+                prev_crops = ref_crops_0
+
+                for i in range(1, total_z):
+                    z_prev = sorted_zs[i - 1]
+                    z_curr = sorted_zs[i]
+
+                    curr_crops = next_z_future.result()
+                    if i + 1 < total_z:
+                        next_z_future = prefetch_pool.submit(_get_or_load_z, sorted_zs[i + 1])
+                    else:
+                        next_z_future = None
+
+                    (d_theta, d_tx, d_ty, n_inliers), prev_ffts = align_z_pair_rigid(
+                        tiles_by_z[z_prev], pos_2d_by_z[z_prev],
+                        tiles_by_z[z_curr], pos_2d_by_z[z_curr],
+                        tile_w, tile_h, devices,
+                        ref_crops=prev_crops if prev_ffts is None else None,
+                        mov_crops=curr_crops,
+                        ref_ffts=prev_ffts,
+                        return_mov_ffts=True,
+                        io_pool=io_pool,
+                    )
+                    prev_crops = curr_crops
+
+                    prev_th, prev_tx, prev_ty = cumulative_rigid[z_prev]
+                    c_p, s_p = math.cos(prev_th), math.sin(prev_th)
+
+                    cum_th = prev_th + d_theta
+                    cum_tx = c_p * d_tx - s_p * d_ty + prev_tx
+                    cum_ty = s_p * d_tx + c_p * d_ty + prev_ty
+                    cumulative_rigid[z_curr] = (cum_th, cum_tx, cum_ty)
+
+                    elapsed = time.time() - t2
+                    eta = (elapsed / i) * (total_trans - i)
+                    pct = (100.0 * i) / total_trans
+                    msg = "[Pass 2/3] Z-Align %d/%d (%.1f%%, inliers=%d) | Elapsed: %s | Remaining: %s" % (
+                        i, total_trans, pct, n_inliers, format_eta(elapsed), format_eta(eta)
+                    )
+                    print("  " + msg, flush=True)
+                    _emit("pass2", p1_span + p2_span * (float(i) / total_trans), elapsed, eta, msg)
+            finally:
+                prefetch_pool.shutdown(wait=True)
+            print("[Pass 2/3] Completed in %s." % format_eta(time.time() - t2), flush=True)
+        else:
+            print("\n[Pass 2/3] Skipped (single Z-section).", flush=True)
 
     # 
     # PASS 3: Export Native TrakEM2 XML Project
